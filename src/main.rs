@@ -4,8 +4,8 @@ use gtk4::gio::{self, AppInfo};
 use gtk4::prelude::*;
 use gtk4::{
     glib, pango, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
-    Entry as GtkEntry, FlowBox, IconTheme, Image, Label, Overlay, Picture,
-    ScrolledWindow, SelectionMode, Stack, StackTransitionType, TextView, WrapMode,
+    Entry as GtkEntry, FlowBox, IconTheme, Image, Label, Overlay, Picture, ScrolledWindow,
+    SelectionMode, Stack, StackTransitionType, TextView, WrapMode,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use infoprober::{Document, Entry};
@@ -711,8 +711,7 @@ fn desktop_file_path(info: &AppInfo) -> Option<PathBuf> {
     let rel_nested = format!("applications/{}", id.replacen('-', "/", 1));
 
     let home = std::env::var("HOME").unwrap_or_default();
-    let user = std::env::var("XDG_DATA_HOME")
-        .unwrap_or_else(|_| format!("{home}/.local/share"));
+    let user = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{home}/.local/share"));
     let sys = std::env::var("XDG_DATA_DIRS")
         .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
 
@@ -3319,18 +3318,18 @@ fn calc_help() -> GtkBox {
     example.append(&help_text("→  5.1076e2938"));
 
     let rows: Vec<GtkBox> = vec![
-        help_row("≈", "tile-teal", "Example", &example),
-        help_row("c", "tile-blue", "Start with", &help_chips(&["c", "="])),
+        help_row("≈", "tile-gray", "Example", &example),
+        help_row("c", "tile-gray", "Start with", &help_chips(&["c", "="])),
         help_row(
             "±",
-            "tile-orange",
+            "tile-gray",
             "Operators",
             &help_chips(&["+", "-", "*", "/", "%", "^", "( )"]),
         ),
-        help_row("π", "tile-purple", "Constants", &help_chips(&["pi", "e"])),
+        help_row("π", "tile-gray", "Constants", &help_chips(&["pi", "e"])),
         help_row(
             "ƒ",
-            "tile-green",
+            "tile-gray",
             "Functions",
             &help_chips(&[
                 "sqrt", "sin", "cos", "tan", "ln", "log", "exp", "abs", "floor", "ceil", "round",
@@ -3414,20 +3413,20 @@ fn clip_help() -> GtkBox {
         vec![
             help_row(
                 "⧉",
-                "tile-blue",
+                "tile-gray",
                 "Search",
                 &help_chips(&["clip", "clipboard", "TEXT"]),
             ),
             help_row(
                 "⌫",
-                "tile-orange",
+                "tile-gray",
                 "Delete",
                 &help_text("Select an entry with ↑ ↓, then press Del"),
             ),
-            help_row("✕", "tile-red", "Clear all", &clear),
+            help_row("✕", "tile-gray", "Clear all", &clear),
             help_row(
                 "↵",
-                "tile-green",
+                "tile-gray",
                 "Enter",
                 &help_text("Selects in clipboard: text, images and files"),
             ),
@@ -3687,12 +3686,18 @@ fn run_video_worker(
 ) {
     use std::io::Read;
     lower_priority();
-    let vf = format!(
-        "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps=24"
-    );
+    let vf = format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps=24");
     let spawned = Command::new("ffmpeg")
         .args([
-            "-v", "error", "-nostdin", "-threads", "2", "-re", "-stream_loop", "-1", "-i",
+            "-v",
+            "error",
+            "-nostdin",
+            "-threads",
+            "2",
+            "-re",
+            "-stream_loop",
+            "-1",
+            "-i",
         ])
         .arg(&path)
         .args(["-an", "-sn", "-vf"])
@@ -5389,7 +5394,7 @@ fn build_window(
             all: unset;
         }
 
-        
+
         scrollbar,
         scrollbar > range > trough,
         scrollbar > range > trough > slider {
@@ -5564,18 +5569,12 @@ fn build_window(
         .help-tile {
             min-width: 26px;
             min-height: 26px;
-            border-radius: 11px;
+            border-radius: 10px;
             font-size: 14px;
             font-weight: 700;
             color: white;
         }
-        .tile-blue { background: linear-gradient(#fff2, rgba(0, 0, 0, 0.28)),  #0a84ff; }
-        .tile-orange { background: linear-gradient(#fff2, rgba(0, 0, 0, 0.28)),  #ff9f0a; }
-        .tile-purple { background: linear-gradient(#fff2, rgba(0, 0, 0, 0.28)),  #bf5af2; }
-        .tile-green { background: linear-gradient(#fff2, rgba(0, 0, 0, 0.28)),  #30d158; }
-        .tile-gray { background: linear-gradient(#fff2, rgba(0, 0, 0, 0.28)),  #8e8e93; }
-        .tile-red { background: linear-gradient(#fff2, rgba(0, 0, 0, 0.28)),  #ff453a; }
-        .tile-teal { background: linear-gradient(#fff2, rgba(0, 0, 0, 0.28)),  #40c8e0; }
+        .tile-gray { background-color: rgba(249, 254, 246, 0.08); }
         .help-chip {
             padding: 2px 9px;
             border-radius: 20px;
