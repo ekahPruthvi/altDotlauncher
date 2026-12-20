@@ -482,6 +482,366 @@ fn niri_open_app_ids() -> Option<HashSet<String>> {
     Some(set)
 }
 
+const SNAPSHOT_PATH: &str = "/var/lib/cynager/desktop/snapshot.probe";
+
+#[derive(Clone)]
+struct SnapEntry {
+    key: String,
+    exec: String,
+    focus: bool,
+    monitor: String,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    workspace: Option<u32>,
+    col: Option<u32>,
+}
+
+#[derive(Clone)]
+struct SnapBlock {
+    name: String,
+    entries: Vec<SnapEntry>,
+}
+
+fn parse_dim(s: &str) -> Option<(i32, i32)> {
+    let (a, b) = s.split_once('x').or_else(|| s.split_once('X'))?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+fn parse_snapshot() -> Vec<SnapBlock> {
+    let Ok(src) = std::fs::read_to_string(SNAPSHOT_PATH) else {
+        return Vec::new();
+    };
+    let Ok(doc) = infoprober::parse(&src) else {
+        eprintln!("snapshot.probe: parse failed");
+        return Vec::new();
+    };
+    let mut blocks = Vec::new();
+    for section in &doc.sections {
+        let mut entries = Vec::new();
+        for e in &section.entries {
+            let Some(map) = e.value.as_map() else {
+                continue;
+            };
+            let get = |k: &str| {
+                map.iter()
+                    .find(|x| x.key == k)
+                    .and_then(|x| x.value.as_str())
+                    .unwrap_or("")
+            };
+            let exec = get("exec").to_string();
+            if exec.is_empty() {
+                continue;
+            }
+            let (x, y) = parse_dim(get("pos")).unwrap_or((0, 0));
+            let (w, h) = parse_dim(get("size")).unwrap_or((0, 0));
+            entries.push(SnapEntry {
+                key: e.key.to_string(),
+                exec,
+                focus: get("focus") == "true",
+                monitor: get("monitor").to_string(),
+                x,
+                y,
+                w,
+                h,
+                workspace: get("workspace").parse::<u32>().ok(),
+                col: get("col").parse::<u32>().ok(),
+            });
+        }
+        if !entries.is_empty() {
+            blocks.push(SnapBlock {
+                name: section.name.to_string(),
+                entries,
+            });
+        }
+    }
+    blocks
+}
+
+fn snapshot_app_info(key: &str, apps: &[AppInfo]) -> Option<AppInfo> {
+    let key_lc = key.to_lowercase();
+    let base = key
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .trim_end_matches('-')
+        .to_lowercase();
+    apps.iter()
+        .find(|a| {
+            let id = a
+                .id()
+                .map(|s| s.trim_end_matches(".desktop").to_lowercase())
+                .unwrap_or_default();
+            let name = a.display_name().to_lowercase();
+            let exe = a
+                .commandline()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+                .unwrap_or_default();
+            id == key_lc
+                || (!base.is_empty() && (id == base || id.ends_with(&base)))
+                || name == key_lc
+                || (!base.is_empty() && name == base)
+                || (!exe.is_empty() && (exe == key_lc || (!base.is_empty() && exe == base)))
+        })
+        .cloned()
+}
+
+fn snapshot_match_ids(key: &str, apps: &[AppInfo]) -> Vec<String> {
+    let mut v = vec![key.to_lowercase()];
+    let base = key
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .trim_end_matches('-')
+        .to_lowercase();
+    if !base.is_empty() && !v.contains(&base) {
+        v.push(base);
+    }
+    if let Some(info) = snapshot_app_info(key, apps) {
+        if let Some(id) = info.id() {
+            let s = id.trim_end_matches(".desktop").to_lowercase();
+            if !v.contains(&s) {
+                v.push(s);
+            }
+        }
+    }
+    v
+}
+
+fn spawn_snapshot_cmd(argv: &[String]) -> Option<u32> {
+    if argv.is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Some(pid)
+}
+
+fn niri_msg(args: &[&str]) -> bool {
+    match Command::new("niri").args(["msg", "action"]).args(args).output() {
+        Ok(o) => {
+            if !o.status.success() {
+                eprintln!(
+                    "[altDot] niri msg action {}: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+            }
+            o.status.success()
+        }
+        Err(e) => {
+            eprintln!("[altDot] niri msg failed: {e}");
+            false
+        }
+    }
+}
+
+fn niri_windows_json() -> Option<Vec<serde_json::Value>> {
+    let out = Command::new("niri")
+        .args(["msg", "--json", "windows"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    v.as_array().cloned()
+}
+
+fn place_snap_windows(pairs: &[(SnapEntry, u64)]) {
+    // 1. Move every window to its monitor first. A monitor change lands the
+    //    window on the target monitor's active workspace, so the workspace
+    //    move must come after. A workspace index is resolved on the window's
+    //    current monitor.
+    for (e, id) in pairs {
+        if !e.monitor.is_empty() {
+            let ids = id.to_string();
+            niri_msg(&["move-window-to-monitor", "--id", &ids, &e.monitor]);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(150));
+
+    // 2. Move every window to its workspace.
+    for (e, id) in pairs {
+        if let Some(ws) = e.workspace {
+            let ids = id.to_string();
+            let wss = ws.to_string();
+            niri_msg(&[
+                "move-window-to-workspace",
+                "--window-id",
+                &ids,
+                &wss,
+                "--focus",
+                "false",
+            ]);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(150));
+
+    // 3. Tiled windows (focus :true). The config opens every app floating, so
+    //    move each window to tiling explicitly, then set column order and width.
+    for (e, id) in pairs.iter().filter(|(e, _)| e.focus) {
+        let ids = id.to_string();
+        niri_msg(&["move-window-to-tiling", "--id", &ids]);
+        niri_msg(&["focus-window", "--id", &ids]);
+        if let Some(col) = e.col {
+            let c = col.to_string();
+            niri_msg(&["move-column-to-index", &c]);
+        }
+        if e.w > 0 {
+            let w = e.w.to_string();
+            niri_msg(&["set-column-width", &w]);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // 4. Floating windows (focus :false). Set floating mode, size, then position.
+    for (e, id) in pairs.iter().filter(|(e, _)| !e.focus) {
+        let ids = id.to_string();
+        niri_msg(&["move-window-to-floating", "--id", &ids]);
+        if e.w > 0 {
+            let w = e.w.to_string();
+            niri_msg(&["set-window-width", "--id", &ids, &w]);
+        }
+        if e.h > 0 {
+            let h = e.h.to_string();
+            niri_msg(&["set-window-height", "--id", &ids, &h]);
+        }
+        niri_msg(&[
+            "move-floating-window",
+            "--id",
+            &ids,
+            "-x",
+            &e.x.to_string(),
+            "-y",
+            &e.y.to_string(),
+        ]);
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    // 5. Leave focus on the first tiled window of the restored layout.
+    if let Some((_, id)) = pairs.iter().find(|(e, _)| e.focus) {
+        let ids = id.to_string();
+        niri_msg(&["focus-window", "--id", &ids]);
+    }
+}
+
+fn launch_snap_entry(e: &SnapEntry, apps: &[AppInfo]) -> Option<u32> {
+    if let Some(info) = snapshot_app_info(&e.key, apps) {
+        if let Some(argv) = terminal_app_argv(&info, None).filter(|a| !a.is_empty()) {
+            if let Some(pid) = spawn_snapshot_cmd(&argv) {
+                return Some(pid);
+            }
+        }
+    }
+    let sh = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        format!("exec {}", e.exec),
+    ];
+    spawn_snapshot_cmd(&sh)
+}
+
+fn run_snapshot_block(block: SnapBlock) {
+    let apps = cached_apps();
+    let existing: HashSet<u64> = niri_windows_json()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|w| w.get("id")?.as_u64())
+        .collect();
+
+    struct PendingSnap {
+        entry: SnapEntry,
+        expected: Vec<String>,
+        pid: Option<u32>,
+        launched_at: Instant,
+        fallback_tried: bool,
+        window_id: Option<u64>,
+    }
+
+    let mut pending: Vec<PendingSnap> = block
+        .entries
+        .iter()
+        .map(|e| PendingSnap {
+            expected: snapshot_match_ids(&e.key, &apps),
+            pid: launch_snap_entry(e, &apps),
+            entry: e.clone(),
+            launched_at: Instant::now(),
+            fallback_tried: false,
+            window_id: None,
+        })
+        .collect();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut claimed: HashSet<u64> = HashSet::new();
+
+    while Instant::now() < deadline {
+        let Some(wins) = niri_windows_json() else {
+            break;
+        };
+        for p in pending.iter_mut().filter(|p| p.window_id.is_none()) {
+            let wait_elapsed = p.launched_at.elapsed() >= Duration::from_millis(1200);
+            let mut found = None;
+            let mut fallback = None;
+            for w in &wins {
+                let Some(id) = w.get("id").and_then(|v| v.as_u64()) else {
+                    continue;
+                };
+                if claimed.contains(&id) {
+                    continue;
+                }
+                let app_id = w
+                    .get("app_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let wpid = w.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+                let id_ok = p.expected.iter().any(|x| x == &app_id);
+                let pid_ok = p.pid.map_or(false, |pid| pid as u64 == wpid);
+                if !existing.contains(&id) && (id_ok || pid_ok) {
+                    found = Some(id);
+                    break;
+                }
+                if wait_elapsed && existing.contains(&id) && id_ok && fallback.is_none() {
+                    fallback = Some(id);
+                }
+            }
+            if found.is_none() && wait_elapsed && !p.fallback_tried {
+                p.fallback_tried = true;
+                found = fallback;
+            }
+            if let Some(id) = found {
+                claimed.insert(id);
+                p.window_id = Some(id);
+            }
+        }
+        let done = pending
+            .iter()
+            .all(|p| p.window_id.is_some() || (p.fallback_tried && p.launched_at.elapsed() >= Duration::from_millis(3000)));
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let pairs: Vec<(SnapEntry, u64)> = pending
+        .into_iter()
+        .filter_map(|p| p.window_id.map(|id| (p.entry, id)))
+        .collect();
+    place_snap_windows(&pairs);
+}
+
 fn spawn_tracker(resolver: HashMap<String, String>, usage: UsageMap) {
     std::thread::spawn(move || {
         let mut last_save = std::time::Instant::now();
@@ -4900,9 +5260,69 @@ impl SearchUi {
     }
 }
 
+fn stacked_icon(icons: &[gio::Icon]) -> gtk4::Fixed {
+    const ICON: i32 = 56;
+    const STEP: i32 = 4;
+    let n = icons.len().max(1);
+    let side = ICON + STEP * (n as i32 - 1);
+    let fixed = gtk4::Fixed::new();
+    fixed.set_size_request(side, side);
+    fixed.set_halign(gtk4::Align::Center);
+    fixed.set_valign(gtk4::Align::Center);
+    for (i, icon) in icons.iter().enumerate() {
+        let img = Image::from_gicon(icon);
+        img.set_pixel_size(ICON);
+        fixed.put(&img, (i as i32 * STEP) as f64, (i as i32 * STEP) as f64);
+    }
+    fixed
+}
+
+fn restore_snapshot(block: SnapBlock, window: &ApplicationWindow) {
+    reset_launch(window);
+    if desktop_needs_show() {
+        signal_capsule();
+    }
+    window.set_visible(false);
+    std::thread::spawn(move || run_snapshot_block(block));
+}
+
+fn make_snapshot_button(block: SnapBlock, window: &ApplicationWindow) -> Button {
+    let apps = cached_apps();
+    let mut icons: Vec<gio::Icon> = Vec::new();
+    for e in &block.entries {
+        let icon: gio::Icon = match snapshot_app_info(&e.key, &apps) {
+            Some(info) => info
+                .icon()
+                .unwrap_or_else(|| gio::ThemedIcon::new("application-x-executable").upcast()),
+            None => gio::ThemedIcon::new("application-x-executable").upcast(),
+        };
+        icons.push(icon);
+    }
+    if icons.is_empty() {
+        icons.push(gio::ThemedIcon::new("application-x-executable").upcast());
+    }
+    icons.truncate(3);
+
+    let stacked = stacked_icon(&icons);
+    let button = Button::builder().child(&stacked).build();
+    button.add_css_class("flat");
+    button.add_css_class("app-btn");
+    button.set_halign(gtk4::Align::Center);
+    button.set_valign(gtk4::Align::Center);
+    button.set_tooltip_text(Some(&format!("snapshot - {}", block.name)));
+
+    let win = window.clone();
+    button.connect_clicked(move |_| restore_snapshot(block.clone(), &win));
+    button
+}
+
 fn populate(grid: &FlowBox, window: &ApplicationWindow) {
     while let Some(child) = grid.first_child() {
         grid.remove(&child);
+    }
+
+    for block in parse_snapshot() {
+        grid.insert(&make_snapshot_button(block, window), -1);
     }
 
     for info in cached_apps().iter() {

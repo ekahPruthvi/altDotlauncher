@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "altDot"
-version = "1.2.50"
+version = "1.2.51"
 dependencies = [
  "async-channel",
  "chrono",
