@@ -4,7 +4,7 @@ use gtk4::gio::{self, AppInfo};
 use gtk4::prelude::*;
 use gtk4::{
     glib, pango, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
-    Entry as GtkEntry, FlowBox, IconTheme, Image, Label, Overlay, Picture, ScrolledWindow,
+    Entry as GtkEntry, FlowBox, IconTheme, Image, Label, Overlay, Picture, Popover, ScrolledWindow,
     SelectionMode, Stack, StackTransitionType, TextView, WrapMode,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -629,7 +629,11 @@ fn spawn_snapshot_cmd(argv: &[String]) -> Option<u32> {
 }
 
 fn niri_msg(args: &[&str]) -> bool {
-    match Command::new("niri").args(["msg", "action"]).args(args).output() {
+    match Command::new("niri")
+        .args(["msg", "action"])
+        .args(args)
+        .output()
+    {
         Ok(o) => {
             if !o.status.success() {
                 eprintln!(
@@ -826,9 +830,10 @@ fn run_snapshot_block(block: SnapBlock) {
                 p.window_id = Some(id);
             }
         }
-        let done = pending
-            .iter()
-            .all(|p| p.window_id.is_some() || (p.fallback_tried && p.launched_at.elapsed() >= Duration::from_millis(3000)));
+        let done = pending.iter().all(|p| {
+            p.window_id.is_some()
+                || (p.fallback_tried && p.launched_at.elapsed() >= Duration::from_millis(3000))
+        });
         if done {
             break;
         }
@@ -1061,8 +1066,113 @@ fn make_app_button(info: AppInfo, window: &ApplicationWindow) -> Button {
     attach_desktop_drag(&button, &info, &image, window);
 
     let win = window.clone();
-    button.connect_clicked(move |b| launch_animated(&info, b, &win));
+    button.connect_clicked({
+        let info = info.clone();
+        let win = win.clone();
+        move |b| launch_animated(&info, b, &win)
+    });
+
+    let (info_add, info_open, src_btn, win) = (info.clone(), info, button.clone(), window.clone());
+    attach_context_menu(
+        &button,
+        vec![
+            (
+                "Open".to_string(),
+                Rc::new(move || launch_animated(&info_open, &src_btn, &win)) as Rc<dyn Fn()>,
+            ),
+            (
+                "Add to Desktop".to_string(),
+                Rc::new(move || add_desktop_shortcut(&info_add)) as Rc<dyn Fn()>,
+            ),
+        ],
+    );
     button
+}
+
+fn attach_context_menu(button: &Button, items: Vec<(String, Rc<dyn Fn()>)>) {
+    let pop = Popover::new();
+    pop.remove_css_class("background");
+    pop.set_has_arrow(false);
+    let menu = GtkBox::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .css_classes(["menuMenu"])
+        .spacing(2)
+        .build();
+    for (label, run) in items {
+        let b = Button::builder()
+            .label(&label)
+            .hexpand(true)
+            .halign(gtk4::Align::Start)
+            .build();
+        b.add_css_class("menubtn");
+        b.set_halign(gtk4::Align::Fill);
+        let pop_c = pop.downgrade();
+        b.connect_clicked(move |_| {
+            if let Some(p) = pop_c.upgrade() {
+                p.popdown();
+            }
+            run();
+        });
+        menu.append(&b);
+    }
+    pop.set_child(Some(&menu));
+    pop.set_has_arrow(false);
+    pop.add_css_class("ctx-pop");
+    pop.set_parent(button);
+
+    let click = gtk4::GestureClick::new();
+    click.set_button(gtk4::gdk::BUTTON_SECONDARY);
+    click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let pop_c = pop.clone();
+    click.connect_pressed(move |_, _, x, y| {
+        pop_c.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        pop_c.popup();
+    });
+    button.add_controller(click);
+}
+
+fn add_desktop_shortcut(info: &AppInfo) {
+    let Some(src) = desktop_file_path(info) else {
+        eprintln!("[altDot] no desktop file for {}", info.display_name());
+        return;
+    };
+    let Some(id) = info.id() else {
+        return;
+    };
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = PathBuf::from(home).join("Desktop");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("[altDot] cannot create {}: {e}", dir.display());
+        return;
+    }
+    let dst = dir.join(id.as_str());
+    if let Err(e) = std::fs::copy(&src, &dst) {
+        eprintln!(
+            "[altDot] cannot copy {} to {}: {e}",
+            src.display(),
+            dst.display()
+        );
+        return;
+    }
+    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+}
+
+fn delete_snapshot_block(name: &str) {
+    let Ok(src) = std::fs::read_to_string(SNAPSHOT_PATH) else {
+        return;
+    };
+    let Ok(mut doc) = infoprober::parse(&src) else {
+        eprintln!("snapshot.probe: parse failed");
+        return;
+    };
+    doc.sections.retain(|s| s.name != name);
+    if let Err(e) = doc.validate() {
+        eprintln!("snapshot.probe not saved: {e}");
+        return;
+    }
+    if let Err(e) = std::fs::write(SNAPSHOT_PATH, doc.render()) {
+        eprintln!("snapshot.probe not saved: {e}");
+    }
 }
 
 fn desktop_file_path(info: &AppInfo) -> Option<PathBuf> {
@@ -5286,7 +5396,7 @@ fn restore_snapshot(block: SnapBlock, window: &ApplicationWindow) {
     std::thread::spawn(move || run_snapshot_block(block));
 }
 
-fn make_snapshot_button(block: SnapBlock, window: &ApplicationWindow) -> Button {
+fn make_snapshot_button(block: SnapBlock, grid: &FlowBox, window: &ApplicationWindow) -> Button {
     let apps = cached_apps();
     let mut icons: Vec<gio::Icon> = Vec::new();
     for e in &block.entries {
@@ -5312,7 +5422,34 @@ fn make_snapshot_button(block: SnapBlock, window: &ApplicationWindow) -> Button 
     button.set_tooltip_text(Some(&format!("snapshot - {}", block.name)));
 
     let win = window.clone();
-    button.connect_clicked(move |_| restore_snapshot(block.clone(), &win));
+    button.connect_clicked({
+        let block = block.clone();
+        let win = win.clone();
+        move |_| restore_snapshot(block.clone(), &win)
+    });
+
+    let (open_win, del_win, name, grid_c) = (
+        window.clone(),
+        window.clone(),
+        block.name.clone(),
+        grid.clone(),
+    );
+    attach_context_menu(
+        &button,
+        vec![
+            (
+                "Open".to_string(),
+                Rc::new(move || restore_snapshot(block.clone(), &open_win)) as Rc<dyn Fn()>,
+            ),
+            (
+                "Delete Snapshot".to_string(),
+                Rc::new(move || {
+                    delete_snapshot_block(&name);
+                    populate(&grid_c, &del_win);
+                }) as Rc<dyn Fn()>,
+            ),
+        ],
+    );
     button
 }
 
@@ -5322,7 +5459,7 @@ fn populate(grid: &FlowBox, window: &ApplicationWindow) {
     }
 
     for block in parse_snapshot() {
-        grid.insert(&make_snapshot_button(block, window), -1);
+        grid.insert(&make_snapshot_button(block, grid, window), -1);
     }
 
     for info in cached_apps().iter() {
@@ -6085,6 +6222,46 @@ fn build_window(
             font-size: 14px;
             font-weight: 300;
             color: rgba(253, 253, 253, 0.29);
+        }
+
+        .menuMenu {
+            all: unset;
+            padding: 5px;
+            border-radius: 25px;
+            background-color: #171717;
+            border: 1px solid #3a3a3a;
+        }
+
+        popover,
+        .popover,
+        .ctx-pop {
+            all: unset;
+            background: transparent;
+            border: none;
+            box-shadow: none;
+            outline: none;
+        }
+
+        popover > box,
+        .popover > box,
+        .ctx-pop > box {
+            all: unset;
+            background: rgba(18, 18, 18, 0.96);
+            border: none;
+            box-shadow: none;
+            border-radius: 40px;
+            padding: 4px;
+        }
+
+        .ctx-pop button {
+            all:unset;
+            background-color: transparent;
+            padding: 10px;
+            color: #ffffff54;
+            border-radius: 22px;
+        }
+        .ctx-pop button:hover {
+            background-color: rgba(255, 255, 255, 0.08);
         }
 
         "#
