@@ -1,6 +1,6 @@
 [package]
 name = "altDot"
-version = "1.3.20"
+version = "1.3.30"
 edition = "2021"
 authors = ["ekahPruthvi <ekahpdp@gmail.com>"]
 description = "An alternate dynamicLauncher"

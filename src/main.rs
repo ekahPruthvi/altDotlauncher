@@ -465,8 +465,8 @@ fn build_resolver(apps: &[AppInfo]) -> HashMap<String, String> {
     map
 }
 
-fn niri_open_app_ids() -> Option<HashSet<String>> {
-    let out = Command::new("niri")
+fn cyri_open_app_ids() -> Option<HashSet<String>> {
+    let out = Command::new("cyri")
         .args(["msg", "--json", "windows"])
         .output()
         .ok()?;
@@ -628,8 +628,8 @@ fn spawn_snapshot_cmd(argv: &[String]) -> Option<u32> {
     Some(pid)
 }
 
-fn niri_msg(args: &[&str]) -> bool {
-    match Command::new("niri")
+fn cyri_msg(args: &[&str]) -> bool {
+    match Command::new("cyri")
         .args(["msg", "action"])
         .args(args)
         .output()
@@ -637,7 +637,7 @@ fn niri_msg(args: &[&str]) -> bool {
         Ok(o) => {
             if !o.status.success() {
                 eprintln!(
-                    "[altDot] niri msg action {}: {}",
+                    "[altDot] cyri msg action {}: {}",
                     args.join(" "),
                     String::from_utf8_lossy(&o.stderr).trim()
                 );
@@ -645,14 +645,14 @@ fn niri_msg(args: &[&str]) -> bool {
             o.status.success()
         }
         Err(e) => {
-            eprintln!("[altDot] niri msg failed: {e}");
+            eprintln!("[altDot] cyri msg failed: {e}");
             false
         }
     }
 }
 
-fn niri_windows_json() -> Option<Vec<serde_json::Value>> {
-    let out = Command::new("niri")
+fn cyri_windows_json() -> Option<Vec<serde_json::Value>> {
+    let out = Command::new("cyri")
         .args(["msg", "--json", "windows"])
         .output()
         .ok()?;
@@ -671,7 +671,7 @@ fn place_snap_windows(pairs: &[(SnapEntry, u64)]) {
     for (e, id) in pairs {
         if !e.monitor.is_empty() {
             let ids = id.to_string();
-            niri_msg(&["move-window-to-monitor", "--id", &ids, &e.monitor]);
+            cyri_msg(&["move-window-to-monitor", "--id", &ids, &e.monitor]);
         }
     }
     std::thread::sleep(Duration::from_millis(150));
@@ -681,7 +681,7 @@ fn place_snap_windows(pairs: &[(SnapEntry, u64)]) {
         if let Some(ws) = e.workspace {
             let ids = id.to_string();
             let wss = ws.to_string();
-            niri_msg(&[
+            cyri_msg(&[
                 "move-window-to-workspace",
                 "--window-id",
                 &ids,
@@ -697,15 +697,15 @@ fn place_snap_windows(pairs: &[(SnapEntry, u64)]) {
     //    move each window to tiling explicitly, then set column order and width.
     for (e, id) in pairs.iter().filter(|(e, _)| e.focus) {
         let ids = id.to_string();
-        niri_msg(&["move-window-to-tiling", "--id", &ids]);
-        niri_msg(&["focus-window", "--id", &ids]);
+        cyri_msg(&["move-window-to-tiling", "--id", &ids]);
+        cyri_msg(&["focus-window", "--id", &ids]);
         if let Some(col) = e.col {
             let c = col.to_string();
-            niri_msg(&["move-column-to-index", &c]);
+            cyri_msg(&["move-column-to-index", &c]);
         }
         if e.w > 0 {
             let w = e.w.to_string();
-            niri_msg(&["set-column-width", &w]);
+            cyri_msg(&["set-column-width", &w]);
         }
         std::thread::sleep(Duration::from_millis(80));
     }
@@ -713,16 +713,16 @@ fn place_snap_windows(pairs: &[(SnapEntry, u64)]) {
     // 4. Floating windows (focus :false). Set floating mode, size, then position.
     for (e, id) in pairs.iter().filter(|(e, _)| !e.focus) {
         let ids = id.to_string();
-        niri_msg(&["move-window-to-floating", "--id", &ids]);
+        cyri_msg(&["move-window-to-floating", "--id", &ids]);
         if e.w > 0 {
             let w = e.w.to_string();
-            niri_msg(&["set-window-width", "--id", &ids, &w]);
+            cyri_msg(&["set-window-width", "--id", &ids, &w]);
         }
         if e.h > 0 {
             let h = e.h.to_string();
-            niri_msg(&["set-window-height", "--id", &ids, &h]);
+            cyri_msg(&["set-window-height", "--id", &ids, &h]);
         }
-        niri_msg(&[
+        cyri_msg(&[
             "move-floating-window",
             "--id",
             &ids,
@@ -737,7 +737,7 @@ fn place_snap_windows(pairs: &[(SnapEntry, u64)]) {
     // 5. Leave focus on the first tiled window of the restored layout.
     if let Some((_, id)) = pairs.iter().find(|(e, _)| e.focus) {
         let ids = id.to_string();
-        niri_msg(&["focus-window", "--id", &ids]);
+        cyri_msg(&["focus-window", "--id", &ids]);
     }
 }
 
@@ -759,7 +759,7 @@ fn launch_snap_entry(e: &SnapEntry, apps: &[AppInfo]) -> Option<u32> {
 
 fn run_snapshot_block(block: SnapBlock) {
     let apps = cached_apps();
-    let existing: HashSet<u64> = niri_windows_json()
+    let existing: HashSet<u64> = cyri_windows_json()
         .unwrap_or_default()
         .iter()
         .filter_map(|w| w.get("id")?.as_u64())
@@ -791,7 +791,7 @@ fn run_snapshot_block(block: SnapBlock) {
     let mut claimed: HashSet<u64> = HashSet::new();
 
     while Instant::now() < deadline {
-        let Some(wins) = niri_windows_json() else {
+        let Some(wins) = cyri_windows_json() else {
             break;
         };
         for p in pending.iter_mut().filter(|p| p.window_id.is_none()) {
@@ -854,7 +854,7 @@ fn spawn_tracker(resolver: HashMap<String, String>, usage: UsageMap) {
         loop {
             std::thread::sleep(Duration::from_secs(POLL_SECS));
 
-            let Some(open_ids) = niri_open_app_ids() else {
+            let Some(open_ids) = cyri_open_app_ids() else {
                 continue;
             };
             let Some(slot) = current_slot() else {
